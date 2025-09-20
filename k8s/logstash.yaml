@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logstash
+  namespace: elk
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: logstash
+  template:
+    metadata:
+      labels:
+        app: logstash
+    spec:
+      containers:
+        - name: logstash
+          image: docker.elastic.co/logstash/logstash:8.12.2
+          ports:
+            - containerPort: 5000
+          volumeMounts:
+            - name: config
+              mountPath: /usr/share/logstash/pipeline/
+      volumes:
+        - name: config
+          configMap:
+            name: logstash-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: logstash
+  namespace: elk
+spec:
+  selector:
+    app: logstash
+  ports:
+    - protocol: TCP
+      port: 5000
+      targetPort: 5000
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-config
+  namespace: elk
+data:
+  logstash.conf: |
+    input {
+      tcp {
+        port => 5000
+        codec => json_lines
+      }
+    }
+
+    filter {
+      ########################################################
+      # Step 1: Identify log source
+      ########################################################
+      if [kubernetes] and [kubernetes][namespace_name] == "apps" {
+        # Regular app logs
+        mutate {
+          rename => { "[kubernetes][labels][app]" => "app" }
+          add_field => { "[@metadata][index]" => "%{app}" }
+          add_field => { "log_source" => "app" }
+          remove_field => [ "kubernetes" ]
+        }
+
+      } else if [kubernetes] and [kubernetes][namespace_name] =~ /kube-system/ {
+        # K8s system logs
+        mutate {
+          add_field => { "[@metadata][index]" => "k8s-%{[kubernetes][labels][k8s-app]}" }
+          add_field => { "log_source" => "k8s" }
+        }
+
+      } else if [kubernetes][labels][app] in ["logstash", "kibana", "elasticsearch"] {
+        # ELK component logs
+        mutate {
+          add_field => { "[@metadata][index]" => "elk-%{[kubernetes][labels][app]}" }
+          add_field => { "log_source" => "elk" }
+        }
+
+      } else {
+        # Unknown source
+        mutate {
+          add_field => { "[@metadata][index]" => "unknown" }
+          add_field => { "log_source" => "unknown" }
+        }
+      }
+
+      ########################################################
+      # Step 2: Extract JSON payload from container logs
+      ########################################################
+      grok {
+        match => { "log" => "%{TIMESTAMP_ISO8601:logtime} %{WORD:stream} %{WORD:flag} %{GREEDYDATA:json_payload}" }
+        tag_on_failure => ["_grokparsefailure"]
+      }
+
+      ########################################################
+      # Step 3: Parse JSON payload for app logs
+      ########################################################
+      if [log_source] == "app" and [app] != "logstash" {
+        json {
+          source => "json_payload"
+          target => "parsed_log"
+          tag_on_failure => ["_jsonparsefailure"]
+        }
+      }
+
+      ########################################################
+      # Step 4: Handle parse failures
+      ########################################################
+      if "_jsonparsefailure" in [tags] or "_grokparsefailure" in [tags] {
+        ruby { code => 'event.set("failed_to_parse", true)' }
+        mutate { add_field => { "raw_log" => "%{log}" } }
+      }
+
+      ########################################################
+      # Step 5: Flatten parsed logs for app logs
+      ########################################################
+      if [parsed_log] {
+        mutate {
+          rename => {
+            "[parsed_log][ip]"      => "ip"
+            "[parsed_log][level]"   => "level"
+            "[parsed_log][message]" => "log_message"
+            "[parsed_log][method]"  => "method"
+            "[parsed_log][path]"    => "path"
+          }
+        }
+      }
+
+      ########################################################
+      # Step 6: Cleanup temporary fields
+      ########################################################
+      mutate {
+        remove_field => [ "log", "json_payload", "flag", "logtime", "parsed_log" ]
+      }
+    }
+
+    output {
+      elasticsearch {
+        hosts => ["http://elasticsearch:9200"]
+        index => "%{[@metadata][index]}-%{+YYYY.MM.dd}"
+      }
+    }

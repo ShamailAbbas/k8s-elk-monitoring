@@ -1,0 +1,18 @@
+{
+  "index_patterns": ["node-app-*","flask-app-*"],
+  "template": {
+    "settings": {
+      "number_of_shards": 3,
+      "number_of_replicas": 1,
+      "index.lifecycle.name": "app-logs-ilm",
+      "index.lifecycle.rollover_alias": "app-logs"
+    },
+    "mappings": {
+      "properties": {
+        "message": { "type": "text" },
+        "severity": { "type": "keyword" },
+        "timestamp": { "type": "date" }
+      }
+    }
+  }
+}

@@ -1,0 +1,178 @@
+
+# ==========================================================================
+# ===================== multi-Node Elasticsearch Cluster ===================
+# ==========================================================================
+
+# ----------------------
+# Headless Service
+# ----------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+  namespace: elk
+  labels:
+    app: elasticsearch
+spec:
+  clusterIP: None
+  selector:
+    app: elasticsearch
+  ports:
+    - port: 9200
+      name: http
+    - port: 9300
+      name: transport
+---
+# ----------------------
+# StatefulSet
+# ----------------------
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: elasticsearch
+  namespace: elk
+spec:
+  serviceName: elasticsearch
+  replicas: 1
+  selector:
+    matchLabels:
+      app: elasticsearch
+  template:
+    metadata:
+      labels:
+        app: elasticsearch
+    spec:
+      serviceAccountName: elasticsearch
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - elasticsearch
+                topologyKey: kubernetes.io/hostname
+
+      initContainers:
+        - name: fix-permissions
+          image: busybox:1.35
+          command:
+            ["sh", "-c", "chown -R 1000:1000 /usr/share/elasticsearch/data"]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: elasticsearch-data
+              mountPath: /usr/share/elasticsearch/data
+
+        # - name: setup-irsa-token
+        #   image: busybox:1.35
+        #   command:
+        #     - sh
+        #     - -c
+        #     - |
+        #       echo "Linking IRSA token for Elasticsearch..."
+        #       mkdir -p /usr/share/elasticsearch/config/repository-s3
+        #       ln -s /var/run/secrets/eks.amazonaws.com/serviceaccount/token \
+        #             /usr/share/elasticsearch/config/repository-s3/aws-web-identity-token-file
+        #       chown -R 1000:0 /usr/share/elasticsearch/config/repository-s3
+        #   volumeMounts:
+        #     - name: es-config
+        #       mountPath: /usr/share/elasticsearch/config/repository-s3
+
+      containers:
+        - name: elasticsearch
+          image: docker.elastic.co/elasticsearch/elasticsearch:8.12.2
+          ports:
+            - containerPort: 9200
+            - containerPort: 9300
+          resources:
+            requests:
+              memory: "2Gi"
+              cpu: "500m"
+            limits:
+              memory: "3Gi"
+              cpu: "1500m"
+          env:
+            - name: cluster.name
+              value: "es-cluster"
+            - name: node.name
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: discovery.seed_hosts
+              value: "elasticsearch-0.elasticsearch.elk.svc.cluster.local"
+            - name: cluster.initial_master_nodes
+              value: "elasticsearch-0"
+            - name: xpack.security.enabled
+              value: "false"
+            - name: xpack.ml.enabled
+              value: "false"
+            - name: network.host
+              value: "0.0.0.0"
+            - name: bootstrap.memory_lock
+              value: "false"
+            - name: node.roles
+              value: "master,data,ingest"
+            - name: ES_JAVA_OPTS
+              value: "-Xms1536m -Xmx1536m"
+          volumeMounts:
+            - name: elasticsearch-data
+              mountPath: /usr/share/elasticsearch/data
+            - name: es-config
+              mountPath: /usr/share/elasticsearch/config/repository-s3
+          readinessProbe:
+            httpGet:
+              path: /_cluster/health?wait_for_status=yellow&timeout=50s
+              port: 9200
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: 9200
+            initialDelaySeconds: 70
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+
+        - name: aws-cli-debug
+          image: amazon/aws-cli:2.15.35
+          command:
+            - sh
+            - -c
+            - |
+              echo "Checking AWS identity..."
+              aws sts get-caller-identity
+              echo "Listing buckets..."
+              aws s3 ls
+              tail -f /dev/null
+
+      volumes:
+        - name: es-config
+          emptyDir: {}
+
+  volumeClaimTemplates:
+    - metadata:
+        name: elasticsearch-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: ebs-sc
+        resources:
+          requests:
+            storage: 10Gi
+---
+# ----------------------
+# ServiceAccount (with IRSA role annotation)
+# ----------------------
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: elasticsearch
+  namespace: elk
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::219840048273:role/ElasticsearchS3Role
